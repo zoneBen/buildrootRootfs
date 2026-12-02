@@ -1,0 +1,27 @@
+# Generic aarch64 root filesystem (ARM64)
+#
+# Paired with board/rootfs/fragments/*.fragment, applied by
+# board/rootfs/build.sh and .github/workflows/build-rootfs.yml.
+# Only the root filesystem is built; no kernel or bootloader.
+BR2_aarch64=y
+
+# Use Bootlin's prebuilt glibc toolchain: avoids a 20+ minute toolchain
+# build in CI and provides C++, wchar and NPTL support required by Qt.
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_AARCH64_GLIBC_STABLE=y
+
+# System
+BR2_TARGET_GENERIC_HOSTNAME="buildroot-arm64"
+BR2_TARGET_GENERIC_ISSUE="Welcome to Buildroot ARM64"
+BR2_SYSTEM_DHCP="eth0"
+BR2_TARGET_TZ_INFO=y
+BR2_TARGET_LOCALTIME="Etc/UTC"
+BR2_ROOTFS_OVERLAY="board/rootfs/overlay"
+
+# Root filesystem images
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+BR2_TARGET_ROOTFS_EXT2_SIZE="512M"
+BR2_TARGET_ROOTFS_TAR=y
+BR2_TARGET_ROOTFS_TAR_GZIP=y

@@ -1,0 +1,209 @@
+name: Buildroot rootfs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'configs/rootfs_*_defconfig'
+      - 'board/rootfs/**'
+      - '.github/workflows/build-rootfs.yml'
+  pull_request:
+    paths:
+      - 'configs/rootfs_*_defconfig'
+      - 'board/rootfs/**'
+      - '.github/workflows/build-rootfs.yml'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Software profile'
+        required: true
+        type: choice
+        default: base
+        options:
+          - base
+          - qt5
+      arch:
+        description: 'Target architecture'
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - arm64
+          - armv7
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.profile || 'base' }}
+  cancel-in-progress: true
+
+jobs:
+  setup:
+    name: Select targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - name: Build arch matrix
+        id: matrix
+        run: |
+          case "${{ inputs.arch || 'all' }}" in
+            arm64) value='["arm64"]' ;;
+            armv7) value='["armv7"]' ;;
+            *)     value='["arm64","armv7"]' ;;
+          esac
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.arch }} (${{ inputs.profile || 'base' }})
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PROFILE: ${{ inputs.profile || 'base' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential bzip2 ca-certificates cpio file flex \
+            gettext git gzip libncurses-dev libssl-dev make patch perl \
+            python3 rsync sed tar unzip wget
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: buildroot-dl-${{ matrix.arch }}-${{ env.PROFILE }}-${{ hashFiles('configs/rootfs_*.defconfig', 'board/rootfs/fragments/*.fragment') }}
+          restore-keys: |
+            buildroot-dl-${{ matrix.arch }}-${{ env.PROFILE }}-
+            buildroot-dl-${{ matrix.arch }}-
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          board/rootfs/build.sh "${{ matrix.arch }}" "$PROFILE" --configure-only
+          grep -E '^BR2_(aarch64|arm|cortex_a9)=y$' "output/${{ matrix.arch }}/.config"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          make O="output/${{ matrix.arch }}" -j"$(nproc)" 2>&1 \
+            | tee "build-${{ matrix.arch }}.log"
+
+      - name: Verify root filesystem
+        run: |
+          set -euo pipefail
+          OUT="output/${{ matrix.arch }}"
+          IMAGES="$OUT/images"
+
+          ls -lh "$IMAGES"
+          file "$IMAGES/rootfs.tar.gz" "$IMAGES/rootfs.ext4"
+
+          case "${{ matrix.arch }}" in
+            arm64)
+              EXPECTED="AArch64"
+              QEMU="qemu-aarch64-static"
+              CXX="$OUT/host/bin/aarch64-linux-g++"
+              ;;
+            armv7)
+              EXPECTED="ARM"
+              QEMU="qemu-arm-static"
+              CXX="$OUT/host/bin/arm-linux-g++"
+              ;;
+          esac
+
+          MACHINE="$(readelf -h "$OUT/target/bin/busybox" | awk -F: '/Machine:/ {gsub(/^ +/, "", $2); print $2}')"
+          echo "busybox ELF machine: $MACHINE"
+          case "$MACHINE" in
+            *"$EXPECTED"*) ;;
+            *) echo "error: unexpected ELF machine '$MACHINE'" >&2; exit 1 ;;
+          esac
+
+          # qemu-user proves that the binaries, the dynamic loader and
+          # glibc shipped in the rootfs actually work together.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          "$QEMU" -L "$OUT/target" "$OUT/target/bin/busybox" echo "busybox-ok"
+
+          if [ "$PROFILE" = "qt5" ]; then
+            test -e "$OUT/target/usr/lib/libQt5Core.so.5"
+            cat > "$OUT/qttest.cpp" <<'EOF'
+          #include <QtCore/QCoreApplication>
+          #include <QtCore/qglobal.h>
+          #include <cstdio>
+
+          int main(int argc, char **argv)
+          {
+              QCoreApplication app(argc, argv);
+              std::printf("qttest-ok Qt %s\n", qVersion());
+              return 0;
+          }
+          EOF
+            "$CXX" -std=c++11 -fPIC \
+              -I "$OUT/staging/usr/include/qt5" \
+              -I "$OUT/staging/usr/include/qt5/QtCore" \
+              "$OUT/qttest.cpp" -o "$OUT/qttest" \
+              -L "$OUT/staging/usr/lib" \
+              -Wl,-rpath-link,"$OUT/staging/usr/lib" \
+              -Wl,-rpath-link,"$OUT/staging/lib" \
+              -lQt5Core
+            "$QEMU" -L "$OUT/target" "$OUT/qttest"
+          fi
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          OUT="output/${{ matrix.arch }}"
+          DEST="artifacts/${{ matrix.arch }}"
+          mkdir -p "$DEST"
+
+          cp "$OUT/images/rootfs.tar.gz" "$DEST/"
+          # rootfs.ext4 is a symlink to the real ext2-named image; dereference
+          # it so the uploaded artifact is a regular file.
+          cp -L "$OUT/images/rootfs.ext4" "$DEST/rootfs.ext4"
+          cp "$OUT/buildroot.config" "$DEST/"
+          ls -lh "$DEST"
+
+      - name: Upload root filesystem
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-${{ matrix.arch }}-${{ env.PROFILE }}
+          path: artifacts/${{ matrix.arch }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.arch }}-${{ env.PROFILE }}
+          path: build-${{ matrix.arch }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        run: |
+          {
+            echo "## Rootfs ${{ matrix.arch }} / $PROFILE"
+            echo
+            echo '```'
+            ls -lh "artifacts/${{ matrix.arch }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

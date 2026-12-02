@@ -1,0 +1,9 @@
+# Buildroot build output and downloaded sources
+/output/
+/dl/
+/build-*.log
+
+# Configuration generated at the top level when building in-tree
+/.config
+/.config.old
+/.br2-external.mk
