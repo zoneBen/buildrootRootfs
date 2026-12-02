@@ -2,7 +2,7 @@ name: Buildroot rootfs
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/qt5']
     paths:
       - 'configs/rootfs_*_defconfig'
       - 'board/rootfs/**'
@@ -57,12 +57,14 @@ jobs:
           echo "value=$value" >> "$GITHUB_OUTPUT"
 
   build:
-    name: ${{ matrix.arch }} (${{ inputs.profile || 'base' }})
+    name: ${{ matrix.arch }} (${{ inputs.profile || (github.ref_name == 'ci/qt5' && 'qt5') || 'base' }})
     needs: setup
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      PROFILE: ${{ inputs.profile || 'base' }}
+      # The ci/qt5 branch is the reproducible way to exercise the Qt
+      # profile without needing a workflow_dispatch token.
+      PROFILE: ${{ inputs.profile || (github.ref_name == 'ci/qt5' && 'qt5') || 'base' }}
     strategy:
       fail-fast: false
       matrix:
